@@ -565,7 +565,7 @@ input[type="checkbox"] { cursor: pointer; }
   <div class="topbar-right">
       <button onclick="saveImage()">🖼 저장</button>
       <button onclick="printContent()">🖨 인쇄</button>
-      <button class="primary" onclick="forceSyncToFirebase()">☁️ Firebase 동기화저장</button>
+      <button class="primary" onclick="forceSyncToFirebase()">☁️ 미반영분 재전송</button>
     </div>
   </div><!-- topbar 닫힘 -->
 
@@ -1217,48 +1217,87 @@ function setStatus(type, ok, msg) {
 }
 
 const PENDING_KEY = 'sijae_pendingSync';
+const FB_TIMEOUT = 10000; // Firebase 응답 대기 최대 10초 (한도초과 등으로 응답이 없을 때 화면 멈춤 방지)
 
-function queueFailedSync(collectionName, row) {
-  try {
-    const q = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]');
-    q.push({collectionName, row, ts: Date.now()});
-    localStorage.setItem(PENDING_KEY, JSON.stringify(q));
-  } catch(e) { console.error('동기화 대기열 저장 오류', e); }
+function fbWithTimeout(p, ms) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms || FB_TIMEOUT))]);
 }
 
-async function retryPendingSync() {
-  if(!fbReady) return;
+// 컬렉션명 → 현재 메모리 배열
+function getCollArr(c) {
+  return ({sales:salesData, deposit:depData, accounts:accData, loans:loanData, stores:storeData,
+           noteTypes:depNoteTypes, marginEntries:marginEntries})[c] || null;
+}
+
+// 미반영 목록: {c, id}만 기록 (재전송 시 '현재 값'을 보냄 → 옛 값으로 덮어쓰기 방지, 중복 제거)
+function readPending() {
   let q = [];
-  try { q = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); } catch(e) { return; }
+  try { q = JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); } catch(e) { q = []; }
+  // 구버전 형식 {collectionName,row,ts} 변환
+  return q.map(it => it.c ? it : {c: it.collectionName, id: it.row && it.row.id}).filter(it => it.c && it.id != null);
+}
+function writePending(q) {
+  try { localStorage.setItem(PENDING_KEY, JSON.stringify(q)); } catch(e) { console.error('동기화 대기열 저장 오류', e); }
+}
+function queueFailedSync(collectionName, row) {
+  const q = readPending();
+  const key = collectionName + '/' + String(row.id);
+  if (!q.some(it => it.c + '/' + String(it.id) === key)) q.push({c: collectionName, id: row.id});
+  writePending(q);
+}
+function pendingKeySet() {
+  return new Set(readPending().map(it => it.c + '/' + String(it.id)));
+}
+
+// 1건을 Firebase에 반영할 데이터로 정리 (수정시각 _u 기록)
+function fbCleanRow(row) {
+  const clean = JSON.parse(JSON.stringify(row));
+  delete clean._docId; delete clean._u; delete clean._deleted;
+  clean._u = window._fbFs.serverTimestamp();
+  return clean;
+}
+
+let _retrying = false;
+async function retryPendingSync() {
+  if(!fbReady || _retrying) return;
+  const q = readPending();
   if(!q.length) return;
-  const {doc, setDoc} = window._fbFs;
-  const remain = [];
-  for(const item of q) {
-    try {
-      const clean = JSON.parse(JSON.stringify(item.row));
-      delete clean._docId;
-      await setDoc(doc(fbDb, item.collectionName, String(item.row.id)), clean);
-    } catch(e) {
-      remain.push(item);
+  _retrying = true;
+  const {doc, setDoc, serverTimestamp} = window._fbFs;
+  let done = 0, i = 0;
+  try {
+    for(; i < q.length; i++) {
+      const it = q[i];
+      const arr = getCollArr(it.c);
+      const row = arr && arr.find(r => String(r.id) === String(it.id));
+      const ref = doc(fbDb, it.c, String(it.id));
+      // 현재 메모리에 있으면 현재 값 저장, 없으면(삭제됨) 삭제표시
+      await fbWithTimeout(row ? setDoc(ref, fbCleanRow(row))
+                              : setDoc(ref, {_deleted:true, _u:serverTimestamp()}, {merge:true}));
+      done++;
     }
+  } catch(e) {
+    console.warn('미반영분 재전송 중단 (한도초과/네트워크):', e.message);
   }
-  localStorage.setItem(PENDING_KEY, JSON.stringify(remain));
-  if(remain.length === 0 && q.length > 0) {
-    setStatus('fb', true, '✅ 미동기화 ' + q.length + '건 복구완료');
-  } else if(remain.length > 0) {
-    setStatus('fb', false, '⚠️ 아직 ' + remain.length + '건 동기화 대기중');
-  }
+  // 처리 중 새로 추가된 항목은 유지
+  const sent = new Set(q.slice(0, done).map(it => it.c + '/' + String(it.id)));
+  const remain = readPending().filter(it => !sent.has(it.c + '/' + String(it.id)));
+  writePending(remain);
+  _retrying = false;
+  if(remain.length === 0) setStatus('fb', true, '✅ 미반영 ' + done + '건 전송완료');
+  else setStatus('fb', false, '⚠️ Firebase 미반영 ' + remain.length + '건 (자동 재시도 대기)');
+  return {done, remain: remain.length};
 }
 setInterval(retryPendingSync, 5*60*1000);
 
 async function initFirebase() {
   try {
     const {initializeApp} = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js");
-    const {getFirestore, collection, getDocs, doc, writeBatch, setDoc, deleteDoc} = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js");
+    const {getFirestore, collection, getDocs, doc, writeBatch, setDoc, deleteDoc, query, where, Timestamp, serverTimestamp} = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js");
     const {getAuth, signInAnonymously, onAuthStateChanged} = await import("https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js");
     fbApp = initializeApp(FIREBASE_CONFIG);
     fbDb = getFirestore(fbApp);
-    window._fbFs = {collection, getDocs, doc, writeBatch, setDoc, deleteDoc};
+    window._fbFs = {collection, getDocs, doc, writeBatch, setDoc, deleteDoc, query, where, Timestamp, serverTimestamp};
 
     // 익명 로그인: 인증 완료 후에만 Firestore 접근
     const auth = getAuth(fbApp);
@@ -1280,104 +1319,118 @@ async function initFirebase() {
 }
 
 async function loadFromFirebase() {
-    const [lsSales, lsDep, lsAcc, lsLoan, lsStore, lsNT, lsMargin, lastSync] = await Promise.all([
+  const [lsSales, lsDep, lsAcc, lsLoan, lsStore, lsNT, lsMargin, syncTs] = await Promise.all([
     loadFromLocal('sales'), loadFromLocal('deposit'), loadFromLocal('accounts'), loadFromLocal('loans'),
-    loadFromLocal('stores'), loadFromLocal('noteTypes'), loadFromLocal('marginEntries'), loadFromLocal('lastSync')
+    loadFromLocal('stores'), loadFromLocal('noteTypes'), loadFromLocal('marginEntries'), loadFromLocal('syncTs')
   ]);
 
-  if(lsSales && lsSales.length) {
-    salesData = lsSales;
-    nextId = Math.max(...salesData.map(r=>r.id||0)) + 1;
-    filteredData = [...salesData];
-    filteredData.sort((a,b)=>b.date.localeCompare(a.date));
-  }
-  if(lsDep && lsDep.length) {
-    depData = lsDep;
-    depNextId = Math.max(...depData.map(r=>r.id||0)) + 1;
-    depFiltered = [...depData];
-  }
-  if(lsAcc && lsAcc.length) { accData = lsAcc; accNextId = Math.max(...accData.map(r=>r.id||0)) + 1; }
-  if(lsLoan && lsLoan.length) { loanData = lsLoan; loanNextId = Math.max(...loanData.map(r=>r.id||0)) + 1; }
-  if(lsStore && lsStore.length) { storeData = lsStore; storeNextId = Math.max(...storeData.map(r=>r.id||0)) + 1; }
+  if(lsSales && lsSales.length) salesData = lsSales;
+  if(lsDep && lsDep.length) depData = lsDep;
+  if(lsAcc && lsAcc.length) accData = lsAcc;
+  if(lsLoan && lsLoan.length) loanData = lsLoan;
+  if(lsStore && lsStore.length) storeData = lsStore;
   if(lsNT && lsNT.length) depNoteTypes = migrateNoteTypes(lsNT);
   if(lsMargin && lsMargin.length) marginEntries = lsMargin;
-
-  const today = todayStr();
-  const syncedToday = lastSync && lastSync.slice(0,10) === today;
-    if(lsSales && lsSales.length && lsDep && lsDep.length && syncedToday) {
-    setStatus('fb', true, '로컬 데이터 로드완료');
-    retryPendingSync();
-    return;
-  }
+  refreshAfterLoad();
 
   if(!fbReady) return;
-  const {collection, getDocs} = window._fbFs;
-  try {
-    const load = async name => {
-      const snap = await getDocs(collection(fbDb, name));
-      return snap.docs.map(d=>({...d.data(), _docId:d.id}));
-    };
-    const [sSnap, dSnap, aSnap, lSnap, stSnap] = await Promise.all([
-      load('sales'), load('deposit'), load('accounts'), load('loans'), load('stores')
-    ]);
+  const {collection, getDocs, query, where, Timestamp} = window._fbFs;
+  const startMs = Date.now();
+  const BIG = ['sales','deposit','accounts','loans','stores'];
+  const pend = pendingKeySet();
+  const strip = d => { const o = {...d.data(), _docId:d.id}; delete o._u; return o; };
+  // 기기 시계 오차 대비 10분 겹쳐서 조회 (겹친 부분은 같은 값으로 덮어써질 뿐)
+  const incremental = !!(syncTs && lsSales && lsSales.length && lsDep && lsDep.length);
 
-    if(sSnap.length) {
-      if(sSnap.length < salesData.length) {
-        console.warn('[안전장치] sales: Firebase('+sSnap.length+') < 로컬('+salesData.length+') - 덮어쓰기 스킵');
-        setStatus('fb', false, '⚠️ sales 동기화 불일치 - 로컬 유지');
-      } else {
-        salesData = sSnap;
-        nextId = Math.max(...salesData.map(r=>r.id||0)) + 1;
-        salesData.sort((a,b)=>b.date.localeCompare(a.date));
-        filteredData = [...salesData];
-      }
+  try {
+    let changed = 0;
+    if(incremental) {
+      // [변경분 동기화] 마지막 동기화 이후 수정/삭제된 문서만 읽기
+      const since = Timestamp.fromMillis(Number(syncTs) - 10*60*1000);
+      const snaps = await Promise.all(BIG.map(c => getDocs(query(collection(fbDb, c), where('_u', '>', since)))));
+      snaps.forEach((snap, i) => {
+        const c = BIG[i];
+        if(!snap.size) return;
+        let arr = getCollArr(c);
+        const idx = new Map(arr.map((r, k) => [String(r.id), k]));
+        const delIds = new Set();
+        snap.docs.forEach(d => {
+          if(pend.has(c + '/' + d.id)) return; // 이 기기에서 아직 미반영된 건은 로컬 값 우선
+          changed++;
+          const row = strip(d);
+          if(row._deleted) { delIds.add(d.id); return; }
+          if(idx.has(d.id)) arr[idx.get(d.id)] = row;
+          else { arr.push(row); idx.set(d.id, arr.length - 1); }
+        });
+        if(delIds.size) setCollArr(c, arr.filter(r => !delIds.has(String(r.id))));
+      });
+    } else {
+      // [기준점 설정] 이 기기에서 새 버전 첫 실행 시 1회만 전체 읽기
+      const snaps = await Promise.all(BIG.map(c => getDocs(collection(fbDb, c))));
+      snaps.forEach((snap, i) => {
+        const c = BIG[i];
+        const remote = snap.docs.map(strip).filter(r => !r._deleted);
+        const local = getCollArr(c);
+        if(!remote.length) return;
+        if(remote.length < local.length) {
+          console.warn('[안전장치] '+c+': Firebase('+remote.length+') < 로컬('+local.length+') - 덮어쓰기 스킵');
+          setStatus('fb', false, '⚠️ '+c+' 동기화 불일치 - 로컬 유지');
+          return;
+        }
+        // 미반영 건은 로컬 값 유지
+        const localById = new Map(local.map(r => [String(r.id), r]));
+        setCollArr(c, remote.map(r => pend.has(c + '/' + String(r.id)) && localById.has(String(r.id)) ? localById.get(String(r.id)) : r));
+        changed += remote.length;
+      });
     }
-    if(dSnap.length) {
-      if(dSnap.length < depData.length) {
-        console.warn('[안전장치] deposit: Firebase('+dSnap.length+') < 로컬('+depData.length+') - 덮어쓰기 스킵');
-        setStatus('fb', false, '⚠️ deposit 동기화 불일치 - 로컬 유지');
-      } else {
-        depData = dSnap;
-        depNextId = Math.max(...depData.map(r=>r.id||0)) + 1;
-        depFiltered = [...depData];
-      }
-    }
-    if(aSnap.length) {
-      if(aSnap.length < accData.length) {
-        console.warn('[안전장치] accounts: Firebase('+aSnap.length+') < 로컬('+accData.length+') - 덮어쓰기 스킵');
-      } else {
-        accData = aSnap; accNextId = Math.max(...accData.map(r=>r.id||0)) + 1;
-      }
-    }
-    if(lSnap.length) {
-      if(lSnap.length < loanData.length) {
-        console.warn('[안전장치] loans: Firebase('+lSnap.length+') < 로컬('+loanData.length+') - 덮어쓰기 스킵');
-      } else {
-        loanData = lSnap; loanNextId = Math.max(...loanData.map(r=>r.id||0)) + 1;
-      }
-    }
-    if(stSnap.length) {
-      if(stSnap.length < storeData.length) {
-        console.warn('[안전장치] stores: Firebase('+stSnap.length+') < 로컬('+storeData.length+') - 덮어쓰기 스킵');
-      } else {
-        storeData = stSnap; storeNextId = Math.max(...storeData.map(r=>r.id||0)) + 1;
-      }
-    }
+
+    // 계정(noteTypes)·마진(marginEntries)은 건수가 적어 매번 전체 읽기
     try {
-      const ntSnap = await load('noteTypes');
-      if(ntSnap.length) depNoteTypes = migrateNoteTypes(ntSnap.map(t=>({id:t.id, name:t.name, color:t.color, parentId:t.parentId})));
-    } catch(e) {}
+      const ntSnap = await getDocs(collection(fbDb, 'noteTypes'));
+      const nt = ntSnap.docs.map(strip).filter(t => !t._deleted);
+      if(nt.length) depNoteTypes = migrateNoteTypes(nt.map(t=>({id:t.id, name:t.name, color:t.color, parentId:t.parentId})));
+    } catch(e) { console.warn('noteTypes 로드 실패', e); }
     try {
-      const mgSnap = await load('marginEntries');
-      if(mgSnap.length) marginEntries = mgSnap;
-    } catch(e) {}
-    saveAllToLocal();
-    setStatus('fb', true, 'Firebase 로드완료');
+      const mgSnap = await getDocs(collection(fbDb, 'marginEntries'));
+      const mg = mgSnap.docs.map(strip).filter(m => !m._deleted);
+      if(mg.length) {
+        const localById = new Map(marginEntries.map(m => [String(m.id), m]));
+        marginEntries = mg.map(m => pend.has('marginEntries/' + String(m.id)) && localById.has(String(m.id)) ? localById.get(String(m.id)) : m);
+      }
+    } catch(e) { console.warn('marginEntries 로드 실패', e); }
+
+    refreshAfterLoad();
+    await saveAllToLocal();
+    await saveToLocal('syncTs', startMs);
+    setStatus('fb', true, incremental ? ('Firebase 변경분 ' + changed + '건 반영') : 'Firebase 전체 로드완료 (기준점 설정)');
     retryPendingSync();
   } catch(e) {
-    setStatus('fb', false, 'Firebase 로드오류');
+    setStatus('fb', false, 'Firebase 로드오류 (로컬 데이터 사용 중)');
     console.error(e);
+    retryPendingSync();
   }
+}
+
+function setCollArr(c, arr) {
+  if(c==='sales') salesData = arr;
+  else if(c==='deposit') depData = arr;
+  else if(c==='accounts') accData = arr;
+  else if(c==='loans') loanData = arr;
+  else if(c==='stores') storeData = arr;
+}
+
+// 불러온 뒤 다음 ID·정렬·필터 목록 갱신
+function refreshAfterLoad() {
+  const maxId = a => a.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+  if(salesData.length) {
+    salesData.sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+    nextId = maxId(salesData) + 1;
+    filteredData = [...salesData];
+  }
+  if(depData.length) { depNextId = maxId(depData) + 1; depFiltered = [...depData]; }
+  if(accData.length) accNextId = maxId(accData) + 1;
+  if(loanData.length) loanNextId = maxId(loanData) + 1;
+  if(storeData.length) storeNextId = maxId(storeData) + 1;
 }
 
 async function saveToFirebase(collectionName, data) {
@@ -1417,24 +1470,29 @@ async function fbSaveOne(collectionName, row) {
   if(!fbReady) { queueFailedSync(collectionName, row); return false; }
   const {doc, setDoc} = window._fbFs;
   try {
-    const clean = JSON.parse(JSON.stringify(row));
-    delete clean._docId;
-    await setDoc(doc(fbDb, collectionName, String(row.id)), clean);
+    await fbWithTimeout(setDoc(doc(fbDb, collectionName, String(row.id)), fbCleanRow(row)));
     return true;
   } catch(e) {
-    console.error('fbSaveOne 오류:', collectionName, row.id, e);
-    setStatus('fb', false, '⚠️ 저장실패 (' + collectionName + ' #' + row.id + ') - 재시도 대기중');
+    console.error('fbSaveOne 오류:', collectionName, row.id, e.message);
     queueFailedSync(collectionName, row);
+    setStatus('fb', false, '⚠️ Firebase 미반영 ' + readPending().length + '건 (자동 재시도 대기)');
     return false;
   }
 }
 
+// 삭제: 문서를 지우지 않고 '삭제표시'를 남겨 다른 기기에도 삭제가 전달되게 함
 async function fbDeleteOne(collectionName, id) {
-  if(!fbReady) return;
-  const {doc, deleteDoc} = window._fbFs;
+  if(!fbReady) { queueFailedSync(collectionName, {id}); return false; }
+  const {doc, setDoc, serverTimestamp} = window._fbFs;
   try {
-    await deleteDoc(doc(fbDb, collectionName, String(id)));
-  } catch(e) { console.error(e); }
+    await fbWithTimeout(setDoc(doc(fbDb, collectionName, String(id)), {_deleted:true, _u:serverTimestamp()}, {merge:true}));
+    return true;
+  } catch(e) {
+    console.error('fbDeleteOne 오류:', collectionName, id, e.message);
+    queueFailedSync(collectionName, {id});
+    setStatus('fb', false, '⚠️ Firebase 미반영 ' + readPending().length + '건 (자동 재시도 대기)');
+    return false;
+  }
 }
 
 async function saveToSheets(sheetName, data) {
@@ -2709,13 +2767,17 @@ async function saveDepRow(){
     detail:document.getElementById('dp-detail').value,
     note:document.getElementById('dp-note').value,
   };
-  if(editDepId){const i=depData.findIndex(x=>x.id===editDepId);depData[i]=row;}
-  else depData.unshift(row);
-  recalcDepBalances();
-  // 변경된 1건만 Firebase에 저장 (전체 재저장 X - 쓰기 쿼터 폭증 방지)
-  await fbSaveOne('deposit', row);
-  saveToLocal('deposit', depData);
-  closeAccModal(); applyDepFilter();
+  if(window._depSaving) return; // 중복 클릭 방지
+  window._depSaving=true;
+  try{
+    if(editDepId){const i=depData.findIndex(x=>x.id===editDepId);depData[i]=row;}
+    else depData.unshift(row);
+    recalcDepBalances();
+    saveToLocal('deposit', depData);
+    closeAccModal(); applyDepFilter();
+    // 변경된 1건만 Firebase에 저장 — 응답을 기다리지 않음 (응답 지연 시 화면 멈춤 방지)
+    fbSaveOne('deposit', row);
+  } finally { window._depSaving=false; }
 }
 function depToggleAll(chk){document.querySelectorAll('.dep-chk').forEach(c=>c.checked=chk.checked);}
 function getDepChecked(){return [...document.querySelectorAll('.dep-chk:checked')].map(c=>parseInt(c.value));}
@@ -4038,7 +4100,8 @@ const LS_KEYS = {
   stores: 'sijae_stores',
   noteTypes: 'sijae_noteTypes',
   marginEntries: 'sijae_marginEntries',
-  lastSync: 'sijae_lastSync'
+  lastSync: 'sijae_lastSync',
+  syncTs: 'sijae_syncTs'
 };
 
 // ===== IndexedDB 로컬 저장소 (localStorage 5MB 한도 해결) =====
@@ -4108,23 +4171,14 @@ async function saveAllToLocal() {
 
 async function forceSyncToFirebase() {
   if(!fbReady) { alert('Firebase 연결이 필요합니다.'); return; }
-  if(!confirm('현재 데이터를 Firebase에 전체 동기화 저장합니다.\n계속하시겠습니까?')) return;
-  setStatus('fb', true, '동기화 중...');
-  try {
-    [...salesData].forEach(r => fbSaveOne('sales', r));
-    [...depData].forEach(r => fbSaveOne('deposit', r));
-    [...accData].forEach(r => fbSaveOne('accounts', r));
-    [...loanData].forEach(r => fbSaveOne('loans', r));
-    [...storeData].forEach(r => fbSaveOne('stores', r));
-    depNoteTypes.forEach(t => fbSaveOne('noteTypes', t));
-    marginEntries.forEach(m => fbSaveOne('marginEntries', m));
-    saveAllToLocal();
-    setStatus('fb', true, '동기화 완료');
-    alert('Firebase 동기화 저장 완료!');
-  } catch(e) {
-    setStatus('fb', false, '동기화 오류');
-    alert('오류 발생: ' + e.message);
-  }
+  // 입력·수정·삭제는 할 때마다 1건씩 바로 저장됨. 이 버튼은 저장에 실패한 '미반영분'만 다시 보냄.
+  const n = readPending().length;
+  if(!n) { alert('Firebase에 미반영된 자료가 없습니다.\n(입력·수정·삭제는 할 때마다 자동 저장됩니다)'); return; }
+  setStatus('fb', true, '미반영분 ' + n + '건 전송 중...');
+  const r = await retryPendingSync();
+  if(!r) { alert('이미 전송 중입니다. 잠시 후 다시 확인해주세요.'); return; }
+  if(r.remain === 0) alert('미반영분 ' + r.done + '건 전송 완료');
+  else alert(r.done + '건 전송, ' + r.remain + '건 미반영\n(Firebase 응답 없음 — 사용량 한도 초과 시 오후 5시 이후 자동 재시도됩니다)');
 }
 
 initDefaultDates();
